@@ -61,8 +61,20 @@ async function verifiedSummary(env, userId) {
 async function simpleChat(env, userId, body) {
   const message = String(body.message || '').trim();
   const categories = await listDocuments(env, 'categories', { ownerId: userId });
-  const amountMatch = message.match(/(?:₹|rs\.?|inr)?\s*(\d+(?:,\d{3})*(?:\.\d{1,2})?)\s*(?:rs\.?|rupees?)?/i);
+  const isExpenseQuery = /\b(how much|what did i spend|total spending|spending summary|expense history|transactions?)\b/i.test(message);
+  const isExplicitExpenseRequest =
+    /\b(spent|paid|bought|purchase)\b|\b(?:log|record|add|create)\s+(?:an?\s+)?(?:expense|purchase)\b|\bexpense\s+(?:of|for)\b/i.test(message);
+  const amountMatch = !isExpenseQuery && isExplicitExpenseRequest
+    ? message.match(/(?:₹|rs\.?|inr)?\s*(\d+(?:,\d{3})*(?:\.\d{1,2})?)(?!\s*(?:hours?|hrs?|minutes?|mins?|days?|weeks?|months?|years?|items?|people|persons?|km|miles?|percent|%))\s*(?:rs\.?|rupees?)?\b/i)
+    : null;
   if (amountMatch && /\b(spent|paid|bought|expense|purchase)\b/i.test(message)) {
+    if (body.mode === 'simple') {
+      return json({
+        response: 'You are in Q&A mode, so I have not prepared or saved an expense. Switch to Tool-Driven mode to continue.',
+        intent: 'action.blocked_by_mode',
+        success: false,
+      });
+    }
     const category = guessCategory(message, categories);
     if (!category) {
       return json({
@@ -90,7 +102,13 @@ async function simpleChat(env, userId, body) {
     });
   }
 
-  if (/\b(summary|spent|spending|income|balance|expense total)\b/i.test(message)) {
+  if (/\b(summary|spend|spent|spending|income|balance|expense total)\b/i.test(message)) {
+    if (/\b(?:19|20)\d{2}\b|\b(?:last|previous) year\b|\b(?:last|previous) month\b/i.test(message)) {
+      return json({
+        response: 'This deployment can currently verify this month’s totals only. Please choose a month supported by your app or ask for this month.',
+        intent: 'finance.period_unsupported',
+      });
+    }
     const verifiedData = await verifiedSummary(env, userId);
     return json({
       response: `This month you have recorded ₹${verifiedData.monthExpense.toFixed(2)} in expenses and ₹${verifiedData.monthIncome.toFixed(2)} in income.`,
@@ -153,7 +171,7 @@ export async function handleChatRequest(request, env, url) {
       messages: [
         {
           role: 'system',
-          content: 'You are XpenseFlow, a concise personal finance assistant. Never claim to have saved, changed, or verified app data. For account data, ask the user to use the app summary. Never request passwords, OTPs, or payment credentials.',
+          content: 'You are XpenseFlow Copilot. Treat the current message as the request and previous turns only as context for a clear follow-up. Never treat questions, examples, dates, counts, or durations as requests to create transactions. Never claim to save, change, or verify app data. Account-specific totals and records must come from verified app data; if unavailable, say so plainly instead of guessing. Never request passwords, OTPs, or payment credentials.',
         },
         ...history,
         { role: 'user', content: String(body.message).slice(0, 4000) },
