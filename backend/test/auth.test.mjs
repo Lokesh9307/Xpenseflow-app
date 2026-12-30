@@ -44,6 +44,9 @@ function makeDatabase() {
               documents.set(`${kind}:${id}`, document);
               return { meta: { changes: 1 } };
             },
+            async all() {
+              return { results: [] };
+            },
           };
         },
       };
@@ -183,7 +186,9 @@ test('application token validation rejects a modified signature', async () => {
     { _id: 'user-id', name: 'Person', email: 'person@example.com' },
     'test-secret'
   );
-  const modifiedToken = `${token.slice(0, -1)}${token.endsWith('a') ? 'b' : 'a'}`;
+  const [header, payload, signature] = token.split('.');
+  const modifiedSignature = `${signature[0] === 'a' ? 'b' : 'a'}${signature.slice(1)}`;
+  const modifiedToken = `${header}.${payload}.${modifiedSignature}`;
 
   await assert.rejects(
     authenticateRequest(
@@ -194,4 +199,52 @@ test('application token validation rejects a modified signature', async () => {
     ),
     (error) => error.status === 401
   );
+});
+
+test('Worker Copilot does not turn a year in a spending question into an expense', async () => {
+  const secret = 'test-chat-jwt-secret';
+  const token = await createAppToken(
+    { _id: 'chat-user', name: 'Person', email: 'person@example.com' },
+    secret
+  );
+  const response = await worker.fetch(
+    new Request('https://unit.test/api/chat', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ message: 'How much did I spend in 2026?' }),
+    }),
+    { DB: makeDatabase(), JWT_SECRET: secret }
+  );
+  const result = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(result.intent, 'finance.period_unsupported');
+  assert.doesNotMatch(result.intent, /expense\.create/);
+});
+
+test('Worker Copilot respects Q&A mode for transaction requests', async () => {
+  const secret = 'test-chat-jwt-secret';
+  const token = await createAppToken(
+    { _id: 'chat-user', name: 'Person', email: 'person@example.com' },
+    secret
+  );
+  const response = await worker.fetch(
+    new Request('https://unit.test/api/chat', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ message: 'Spent ₹400 on petrol', mode: 'simple' }),
+    }),
+    { DB: makeDatabase(), JWT_SECRET: secret }
+  );
+  const result = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(result.intent, 'action.blocked_by_mode');
+  assert.equal(result.success, false);
 });

@@ -124,7 +124,7 @@ async function syncToPersonalExpenses(env, group, expense, payerId) {
         userId,
         name: 'Split Expense',
         limit: 5000,
-        color: '#8b5cf6',
+        color: '#77874F',
         icon: 'people-outline',
         isDefault: false,
       });

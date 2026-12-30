@@ -12,7 +12,7 @@ import { HttpError } from './errors.mjs';
 import { json, protectedUser, readJson, routeMatch } from './http.mjs';
 
 const defaultCategories = [
-  { name: 'Food & Dining', limit: 8000, color: '#A78BFA', icon: 'fast-food-outline' },
+  { name: 'Food & Dining', limit: 8000, color: '#77874F', icon: 'fast-food-outline' },
   { name: 'Shopping', limit: 5000, color: '#84CC16', icon: 'cart-outline' },
   { name: 'Travel & Commute', limit: 4000, color: '#38BDF8', icon: 'car-outline' },
   { name: 'Bills & Utilities', limit: 6000, color: '#F59E0B', icon: 'flash-outline' },
@@ -193,8 +193,8 @@ async function addExpense(env, userId, body) {
       matching = await insertDocument(env, 'categories', {
         userId,
         name: resolvedName.trim(),
-        limit: 5000,
-        monthlyLimit: 5000,
+        limit: null,
+        monthlyLimit: null,
         color: '#0D9488',
         icon: 'LayoutGrid',
       });
@@ -240,10 +240,11 @@ async function handleCategories(request, env, user, pathname) {
     return json(await insertDocument(env, 'categories', {
       userId: user.id,
       name: body.name,
-      limit: body.limit || 5000,
+      limit: body.limit ?? body.monthlyLimit ?? null,
+      monthlyLimit: body.limit ?? body.monthlyLimit ?? null,
       warningThreshold: body.warningThreshold || 80,
       criticalThreshold: body.criticalThreshold || 95,
-      color: body.color || '#A78BFA',
+      color: body.color || '#77874F',
       icon: body.icon || 'fast-food-outline',
     }), 201);
   }
@@ -251,6 +252,10 @@ async function handleCategories(request, env, user, pathname) {
   const id = routeMatch(pathname, /^\/api\/categories\/([^/]+)$/)?.[0];
   if (!id) return null;
   const body = method === 'PUT' ? await readJson(request) : {};
+  const hasBudgetLimit =
+    Object.prototype.hasOwnProperty.call(body, 'limit') ||
+    Object.prototype.hasOwnProperty.call(body, 'monthlyLimit');
+  const categoryLimit = body.limit ?? body.monthlyLimit ?? null;
   const categories = await listDocuments(env, 'categories', { ownerId: user.id });
   let category = categories.find((item) => item._id === id || item.name === id || item.name === body.previousName);
   if (method === 'PUT') {
@@ -258,13 +263,18 @@ async function handleCategories(request, env, user, pathname) {
       category = await insertDocument(env, 'categories', {
         userId: user.id,
         name: body.name || 'New Category',
-        limit: body.limit || body.monthlyLimit || 5000,
+        ...(hasBudgetLimit
+          ? { limit: categoryLimit, monthlyLimit: categoryLimit }
+          : {}),
         color: body.color || '#0D9488',
         icon: body.icon || 'Food & Dining',
       });
     } else {
       if (body.name) category.name = body.name;
-      if (body.limit || body.monthlyLimit) category.limit = body.limit || body.monthlyLimit;
+      if (hasBudgetLimit) {
+        category.limit = categoryLimit;
+        category.monthlyLimit = categoryLimit;
+      }
       for (const field of ['warningThreshold', 'criticalThreshold', 'color', 'icon']) {
         if (body[field] !== undefined) category[field] = body[field];
       }
@@ -590,6 +600,85 @@ async function syncTiffinExpenses(env, user, enabled) {
   }
 }
 
+async function computeSha1Hex(input) {
+  const bytes = new TextEncoder().encode(input);
+  const digest = await crypto.subtle.digest('SHA-1', bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+function arrayBufferToBase64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+async function uploadAvatarToCloudinary(env, userId, fileDataUri) {
+  const cloudName = env.CLOUDINARY_CLOUD_NAME;
+  const apiKey = env.CLOUDINARY_API_KEY;
+  const apiSecret = env.CLOUDINARY_API_SECRET;
+  if (!cloudName || !apiKey || !apiSecret) {
+    throw new HttpError(503, 'Cloudinary is not configured on the server');
+  }
+
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const folder = 'xpenseflow/avatars';
+  const publicId = `avatar_${userId}`;
+  const overwrite = 'true';
+  const transformation = 'c_fill,g_face,h_320,w_320/q_auto,f_auto';
+  const signPayload = `folder=${folder}&overwrite=${overwrite}&public_id=${publicId}&timestamp=${timestamp}&transformation=${transformation}${apiSecret}`;
+  const signature = await computeSha1Hex(signPayload);
+
+  const form = new FormData();
+  form.append('file', fileDataUri);
+  form.append('api_key', apiKey);
+  form.append('timestamp', timestamp);
+  form.append('signature', signature);
+  form.append('folder', folder);
+  form.append('public_id', publicId);
+  form.append('overwrite', overwrite);
+  form.append('transformation', transformation);
+
+  const response = await fetch(
+    `https://api.cloudinary.com/v1_1/${encodeURIComponent(cloudName)}/image/upload`,
+    { method: 'POST', body: form }
+  );
+  const result = await response.json().catch(() => null);
+  if (!response.ok || !result?.secure_url) {
+    throw new HttpError(502, result?.error?.message || 'Cloudinary upload failed');
+  }
+  return String(result.secure_url);
+}
+
+async function destroyAvatarFromCloudinary(env, userId) {
+  const cloudName = env.CLOUDINARY_CLOUD_NAME;
+  const apiKey = env.CLOUDINARY_API_KEY;
+  const apiSecret = env.CLOUDINARY_API_SECRET;
+  if (!cloudName || !apiKey || !apiSecret) return;
+
+  try {
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const publicId = `xpenseflow/avatars/avatar_${userId}`;
+    const signature = await computeSha1Hex(`public_id=${publicId}&timestamp=${timestamp}${apiSecret}`);
+    const form = new FormData();
+    form.append('public_id', publicId);
+    form.append('api_key', apiKey);
+    form.append('timestamp', timestamp);
+    form.append('signature', signature);
+    await fetch(
+      `https://api.cloudinary.com/v1_1/${encodeURIComponent(cloudName)}/image/destroy`,
+      { method: 'POST', body: form }
+    );
+  } catch {
+    // Non-fatal cleanup
+  }
+}
+
 async function handleProfile(request, env, user, pathname) {
   const method = request.method.toUpperCase();
   if (pathname === '/api/profile' && method === 'GET') {
@@ -614,6 +703,52 @@ async function handleProfile(request, env, user, pathname) {
     }
     const saved = await saveDocument(env, 'users', profile);
     return json({ success: true, user: saved });
+  }
+  if (pathname === '/api/profile/avatar' && method === 'POST') {
+    const profile = await getDocument(env, 'users', user.id);
+    if (!profile) throw new HttpError(404, 'User not found');
+
+    const contentType = request.headers.get('content-type') || '';
+    let dataUri = '';
+
+    if (contentType.includes('multipart/form-data')) {
+      const formData = await request.formData();
+      const file = formData.get('file');
+      if (!file || typeof file === 'string') {
+        throw new HttpError(400, 'No image file provided');
+      }
+      if (!String(file.type || '').startsWith('image/')) {
+        throw new HttpError(400, 'File must be an image');
+      }
+      if (file.size > 5 * 1024 * 1024) {
+        throw new HttpError(400, 'Image must be under 5MB');
+      }
+      const b64 = arrayBufferToBase64(await file.arrayBuffer());
+      dataUri = `data:${file.type};base64,${b64}`;
+    } else {
+      const body = await readJson(request);
+      const raw = String(body.imageBase64 || '').trim();
+      if (!raw || !/^data:image\/(jpeg|jpg|png|webp|gif);base64,/i.test(raw)) {
+        throw new HttpError(400, 'Provide a valid base64 image data URI');
+      }
+      if (raw.length > 7.5 * 1024 * 1024) {
+        throw new HttpError(400, 'Image must be under 5MB');
+      }
+      dataUri = raw;
+    }
+
+    const avatarUrl = await uploadAvatarToCloudinary(env, user.id, dataUri);
+    profile.avatar = avatarUrl;
+    const saved = await saveDocument(env, 'users', profile);
+    return json({ success: true, avatarUrl, user: saved });
+  }
+  if (pathname === '/api/profile/avatar' && method === 'DELETE') {
+    const profile = await getDocument(env, 'users', user.id);
+    if (!profile) throw new HttpError(404, 'User not found');
+    await destroyAvatarFromCloudinary(env, user.id);
+    profile.avatar = '';
+    const saved = await saveDocument(env, 'users', profile);
+    return json({ success: true, avatarUrl: '', user: saved });
   }
   if (pathname === '/api/profile/reset-data' && method === 'POST') {
     const body = await readJson(request);
